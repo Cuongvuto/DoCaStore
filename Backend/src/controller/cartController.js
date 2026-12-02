@@ -1,5 +1,5 @@
 import Cart from '../models/cartModel.js';
-import mongoose from 'mongoose';
+import { changeCart } from '../services/cartService.js';
 import Order from '../models/oderModel.js';
 
 // 1. LẤY CHI TIẾT GIỎ HÀNG 
@@ -30,17 +30,18 @@ export const getCart = async (req, res) => {
     // --- BẮT ĐẦU TÍNH TỔNG TIỀN ---
     let subTotal = 0; // Đổi tên thành subTotal cho chuẩn "Tạm tính"
 
-    // Lọc bỏ những "bóng ma"
+    // Remove only the missing rows; never save a stale copy over concurrent additions.
     const validItems = cart.items.filter(item => item.product_id !== null);
 
     validItems.forEach(item => {
       subTotal += item.product_id.price * item.quantity;
     });
 
-    if (validItems.length !== cart.items.length) {
-        cart.items = validItems;
-        await cart.save();
+    const missingIds = cart.items.filter(item => item.product_id === null).map(item => item._id);
+    if (missingIds.length) {
+      await Cart.updateOne({ _id: cart._id }, { $pull: { items: { _id: { $in: missingIds } } }, $inc: { __v: 1 } });
     }
+
     // --- KẾT THÚC TÍNH TỔNG TIỀN ---
 
     // ==========================================
@@ -83,101 +84,31 @@ export const getCart = async (req, res) => {
   }
 };
 
-// 2. THÊM SẢN PHẨM VÀO GIỎ HÀNG
+const cartError = (res, error) => {
+  const conflict = error.name === 'VersionError';
+  return res.status(conflict ? 409 : error.status || 500).json({
+    success: false,
+    message: conflict ? 'Giỏ hàng vừa thay đổi. Vui lòng tải lại và thử lại.' : error.status ? error.message : 'Không thể cập nhật giỏ hàng. Vui lòng thử lại.'
+  });
+};
 
 export const addToCart = async (req, res) => {
   try {
-    const userId = req.user.id;
-    const { product_id, quantity } = req.body;
-
-    // Kiểm tra dữ liệu đầu vào
-    if (!product_id || !quantity || quantity < 1) {
-      return res.status(400).json({ success: false, message: 'Dữ liệu không hợp lệ!' });
-    }
-
-    let cart = await Cart.findOne({ user_id: userId });
-
-    // KỊCH BẢN 1: User chưa có giỏ hàng -> Tạo mới luôn
-    if (!cart) {
-      const newCart = new Cart({
-        user_id: userId,
-        items: [{ product_id, quantity }]
-      });
-      await newCart.save();
-      return res.status(201).json({ success: true, message: 'Đã thêm vào giỏ hàng!', data: newCart });
-    }
-
-    // KỊCH BẢN 2: User đã có giỏ hàng -> Kiểm tra xem sản phẩm này đã nằm trong giỏ chưa
-    const itemIndex = cart.items.findIndex(item => item.product_id.toString() === product_id);
-
-    if (itemIndex > -1) {
-      // 2.1 Nếu đã có rồi -> Cộng dồn số lượng lên
-      cart.items[itemIndex].quantity += quantity;
-    } else {
-      // 2.2 Nếu chưa có -> Push sản phẩm mới vào mảng items
-      cart.items.push({ product_id, quantity });
-    }
-
-    await cart.save();
-    return res.status(200).json({ success: true, message: 'Đã cập nhật giỏ hàng!', data: cart });
-
-  } catch (error) {
-    return res.status(500).json({ success: false, message: 'Lỗi server', error: error.message });
-  }
+    const { cart, created } = await changeCart(req.user.id, req.body?.product_id, req.body?.quantity, 'add');
+    return res.status(created ? 201 : 200).json({ success: true, message: 'Đã thêm vào giỏ hàng!', data: cart });
+  } catch (error) { return cartError(res, error); }
 };
-
-// 3. CẬP NHẬT SỐ LƯỢNG 1 SẢN PHẨM TRONG GIỎ (Tăng/Giảm)
 
 export const updateCartItem = async (req, res) => {
   try {
-    const userId = req.user.id;
-    
-    const product_id = req.params.id;
-    const { quantity } = req.body;
-
-    let cart = await Cart.findOne({ user_id: userId });
-    if (!cart) return res.status(404).json({ success: false, message: 'Không tìm thấy giỏ hàng!' });
-
-    const itemIndex = cart.items.findIndex(item => item.product_id.toString() === product_id);
-
-    if (itemIndex === -1) {
-      return res.status(404).json({ success: false, message: 'Sản phẩm không tồn tại trong giỏ!' });
-    }
-
-    // Nếu người dùng giảm số lượng xuống 0 (hoặc âm) -> Xóa luôn sản phẩm đó khỏi giỏ
-    if (quantity <= 0) {
-      cart.items.splice(itemIndex, 1); 
-    } else {
-      // Cập nhật lại số lượng mới
-      cart.items[itemIndex].quantity = quantity;
-    }
-
-    await cart.save();
+    const { cart } = await changeCart(req.user.id, req.params.id, req.body?.quantity, 'update');
     return res.status(200).json({ success: true, message: 'Đã cập nhật số lượng!', data: cart });
-
-  } catch (error) {
-    return res.status(500).json({ success: false, message: 'Lỗi server', error: error.message });
-  }
+  } catch (error) { return cartError(res, error); }
 };
-
-// 4. XÓA 1 SẢN PHẨM KHỎI GIỎ HÀNG
 
 export const removeFromCart = async (req, res) => {
   try {
-    const userId = req.user.id;
-    
-    const product_id = req.params.id; 
-
-    let cart = await Cart.findOne({ user_id: userId });
-    if (!cart) return res.status(404).json({ success: false, message: 'Không tìm thấy giỏ hàng!' });
-
-    // Lọc bỏ sản phẩm có ID trùng với ID gửi lên
-    cart.items = cart.items.filter(item => item.product_id.toString() !== product_id);
-
-    await cart.save();
+    const { cart } = await changeCart(req.user.id, req.params.id, undefined, 'remove');
     return res.status(200).json({ success: true, message: 'Đã xóa sản phẩm khỏi giỏ!', data: cart });
-
-  } catch (error) {
-    return res.status(500).json({ success: false, message: 'Lỗi server', error: error.message });
-  }
+  } catch (error) { return cartError(res, error); }
 };

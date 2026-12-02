@@ -23,6 +23,8 @@ import { updateProduct } from '../src/controller/productController.js';
 import { expireOrders, startCronJobs } from '../src/utils/cronjob.js';
 import { mountOrderRoutes } from '../src/routes/orderRoutes.js';
 import { signatureFor } from '../src/services/paymentService.js';
+import { changeCart } from '../src/services/cartService.js';
+import { addToCart, updateCartItem, removeFromCart, getCart } from '../src/controller/cartController.js';
 
 let replica;
 before(async () => {
@@ -45,6 +47,97 @@ async function customer(email, product, quantity = 1) {
 }
 const product = (stock = 10) => Product.create({ name: 'Rod', price: 100000, stock, category_id: new mongoose.Types.ObjectId() });
 const coupon = () => Coupon.create({ code: 'TEST', discountPercent: 10, usageLimit: 1, expiryDate: new Date(Date.now() + 86400000) });
+
+test('cart rejects malformed quantities and product IDs without changing saved items', async () => {
+  const p = await product(); const u = await customer('cart-input@test.local', p, 2);
+  for (const quantity of ['2', 1.5, -1, null, true, {}, [], Number.MAX_SAFE_INTEGER + 1, undefined]) {
+    for (const handler of [addToCart, updateCartItem]) {
+      const res = response();
+      await handler({ user: { id: u._id }, params: { id: String(p._id) }, body: { product_id: String(p._id), quantity } }, res);
+      assert.equal(res.statusCode, 400);
+      assert.equal((await Cart.findOne({ user_id: u._id })).items[0].quantity, 2);
+    }
+  }
+  const zero = response();
+  await addToCart({ user: { id: u._id }, body: { product_id: String(p._id), quantity: 0 } }, zero);
+  assert.equal(zero.statusCode, 400);
+  for (const handler of [addToCart, updateCartItem, removeFromCart]) {
+    const res = response();
+    await handler({ user: { id: u._id }, params: { id: 'bad-id' }, body: { product_id: 'bad-id', quantity: 1 } }, res);
+    assert.equal(res.statusCode, 400);
+  }
+});
+
+test('cart additions and updates enforce product existence and cumulative stock', async () => {
+  const p = await product(5); const u = await customer('cart-stock@test.local', p, 2);
+  const add = response();
+  await addToCart({ user: { id: u._id }, body: { product_id: String(p._id), quantity: 2 } }, add);
+  assert.equal(add.statusCode, 200);
+  assert.equal(add.body.data.items[0].quantity, 4);
+  await assert.rejects(changeCart(u._id, String(p._id), 2, 'add'), { status: 409 });
+  await assert.rejects(changeCart(u._id, String(p._id), 6, 'update'), { status: 409 });
+  await assert.rejects(changeCart(u._id, String(new mongoose.Types.ObjectId()), 1, 'add'), { status: 404 });
+  await Product.updateOne({ _id: p._id }, { $set: { stock: 0 } });
+  await assert.rejects(changeCart(u._id, String(p._id), 1, 'add'), { status: 409 });
+  assert.equal((await Cart.findOne({ user_id: u._id })).items[0].quantity, 4);
+});
+
+test('cart supports creation, zero removal and cleanup or removal of deleted products', async () => {
+  const p = await product(); const u = await User.create({ name: 'Cart test', email: 'cart-create@test.local', password: 'test-only', isVerified: true });
+  const created = response();
+  await addToCart({ user: { id: u._id }, body: { product_id: String(p._id), quantity: 2 } }, created);
+  assert.equal(created.statusCode, 201);
+  const zero = response();
+  await updateCartItem({ user: { id: u._id }, params: { id: String(p._id) }, body: { quantity: 0 } }, zero);
+  assert.equal(zero.statusCode, 200);
+  assert.equal(zero.body.data.items.length, 0);
+  await changeCart(u._id, String(p._id), 1, 'add');
+  await Product.deleteOne({ _id: p._id });
+  const read = response();
+  await getCart({ user: { id: u._id } }, read);
+  assert.equal(read.statusCode, 200);
+  assert.equal(read.body.data.items.length, 0);
+  assert.equal((await Cart.findOne({ user_id: u._id })).items.length, 0);
+  // A customer can also remove a stale row directly without fetching the cart first.
+  await Cart.updateOne({ user_id: u._id }, { $push: { items: { product_id: p._id, quantity: 1 } } });
+  const removed = response();
+  await removeFromCart({ user: { id: u._id }, params: { id: String(p._id) } }, removed);
+  assert.equal(removed.statusCode, 200);
+  assert.equal(removed.body.data.items.length, 0);
+});
+
+test('concurrent cart creation and additions preserve one row and every addition', async () => {
+  const p = await product(20); const u = await User.create({ name: 'Cart test', email: 'cart-race@test.local', password: 'test-only', isVerified: true });
+  await Promise.all(Array.from({ length: 4 }, () => changeCart(u._id, String(p._id), 1, 'add')));
+  assert.equal(await Cart.countDocuments({ user_id: u._id }), 1);
+  const saved = await Cart.findOne({ user_id: u._id });
+  assert.equal(saved.items.length, 1);
+  assert.equal(saved.items[0].quantity, 4);
+  assert.equal((await Product.findById(p._id)).stock, 20);
+});
+
+test('cart schema rejects fractional and unsafe quantities outside the API', async () => {
+  for (const quantity of [1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    const cart = new Cart({ user_id: new mongoose.Types.ObjectId(), items: [{ product_id: new mongoose.Types.ObjectId(), quantity }] });
+    await assert.rejects(cart.validate(), { name: 'ValidationError' });
+  }
+});
+
+test('concurrent additions cannot exceed stock and checkout preserves a later addition', async () => {
+  const p = await product(5); const u = await customer('cart-checkout@test.local', p, 2);
+  const attempts = await Promise.allSettled([changeCart(u._id, String(p._id), 2, 'add'), changeCart(u._id, String(p._id), 2, 'add')]);
+  assert.equal(attempts.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(attempts.find(result => result.status === 'rejected').reason.status, 409);
+  assert.equal((await Cart.findOne({ user_id: u._id })).items[0].quantity, 4);
+  // Give checkout and another tab enough stock for either serialization order.
+  await Product.updateOne({ _id: p._id }, { $set: { stock: 20 } });
+  const [{ order }] = await Promise.all([placeOrder(u._id, input), changeCart(u._id, String(p._id), 1, 'add')]);
+  const remaining = await Cart.findOne({ user_id: u._id });
+  const orderedQuantity = order.products.reduce((sum, item) => sum + item.quantity, 0);
+  const cartQuantity = remaining.items.reduce((sum, item) => sum + item.quantity, 0);
+  assert.equal(orderedQuantity + cartQuantity, 5);
+  assert.equal((await Product.findById(p._id)).stock, 20 - orderedQuantity);
+});
 
 test('stale admin stock cannot overwrite a checkout; metadata-only edits preserve live stock', async () => {
   const p = await product(10); const u = await customer('stock@test.local', p, 2);

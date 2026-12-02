@@ -126,6 +126,9 @@ function CheckoutContent() {
       {unavailable && !uncertain && <PurchaseAlert>Một số sản phẩm đã hết hàng hoặc không đủ số lượng. <Link className="purchase-text-button" to="/cart">Cập nhật giỏ hàng</Link></PurchaseAlert>}
       <div className="cart-layout">
         <form id="checkout-form" className="purchase-form purchase-stack" onSubmit={placeOrder}>
+          <div className="checkout-products" id="checkout-products">
+            <PurchaseCard title={'Sản phẩm trong đơn · ' + items.reduce((sum, item) => sum + item.quantity, 0)} icon={Package} action={<Link className="purchase-text-button" to="/cart">Sửa giỏ hàng</Link>}><PurchaseProducts items={items} cart /></PurchaseCard>
+          </div>
           <fieldset disabled={placing || uncertain}>
             <PurchaseCard title="Thông tin giao hàng" icon={MapPin}>
               {addressWarning && <PurchaseAlert>{addressWarning}</PurchaseAlert>}
@@ -145,7 +148,6 @@ function CheckoutContent() {
               </div>
             </PurchaseCard>
           </fieldset>
-          <PurchaseCard title={'Sản phẩm trong đơn · ' + items.reduce((sum, item) => sum + item.quantity, 0)} icon={Package} action={<Link className="purchase-text-button" to="/cart">Sửa giỏ hàng</Link>}><PurchaseProducts items={items} cart /></PurchaseCard>
           <fieldset disabled={placing || uncertain || couponBusy}>
             <PurchaseCard title="Ưu đãi của bạn" icon={TicketPercent}>
               <label className="purchase-field" htmlFor="checkout-coupon">Mã giảm giá</label><div className="purchase-coupon"><input id="checkout-coupon" value={coupon} disabled={Boolean(appliedCoupon)} maxLength={50} onChange={event => setCoupon(event.target.value)} placeholder="Nhập mã ưu đãi" onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); if (!appliedCoupon) void applyCoupon(); } }} /><button type="button" className="cart-button cart-button-outline" onClick={() => applyCoupon(Boolean(appliedCoupon))}>{couponBusy ? 'Đang kiểm tra…' : appliedCoupon ? 'Gỡ mã' : 'Áp dụng'}</button></div>

@@ -18,11 +18,12 @@ const cartSchema = new mongoose.Schema({
         type: Number, 
         required: true,
         default: 1,
-        min: [1, 'Số lượng sản phẩm tối thiểu phải là 1'] // 🔴 Chặn số lượng âm hoặc 0
+        min: [1, 'Số lượng sản phẩm tối thiểu phải là 1'],
+        validate: { validator: Number.isSafeInteger, message: 'Số lượng phải là số nguyên an toàn.' }
       }
     }
   ]
-}, { timestamps: true });
+}, { timestamps: true, optimisticConcurrency: true });
 
 const Cart = mongoose.model('Cart', cartSchema);
 
